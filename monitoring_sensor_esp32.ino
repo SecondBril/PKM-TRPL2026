@@ -24,7 +24,11 @@
     - ArduinoJson       (by Benoit Blanchon)
     - OneWire           (by Paul Stoffregen)
     - DallasTemperature (by Miles Burton)
-  (WiFi.h, HTTPClient.h, Preferences.h sudah bawaan ESP32 core)
+    - LiquidCrystal I2C (by Frank de Brabander) -> untuk LCD 20x4 realtime
+  (WiFi.h, HTTPClient.h, Preferences.h, Wire.h sudah bawaan ESP32 core)
+
+  WIRING LCD 20x4 I2C (default ESP32):
+    SDA -> GPIO21   SCL -> GPIO22   VCC -> 5V   GND -> GND
   ============================================================
 */
 
@@ -35,6 +39,8 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <time.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h> // install via Library Manager: "LiquidCrystal I2C" by Frank de Brabander
 
 // ------------------- KONFIGURASI WIFI -------------------
 const char* WIFI_SSID     = "NAMA_WIFI_ANDA";
@@ -53,9 +59,17 @@ const unsigned long SEND_INTERVAL = 10000; // interval kirim data (ms) -> 10 det
 #define PIN_TDS          32  // ADC1, analog TDS sensor
 #define PIN_ONEWIRE_TEMP 4   // digital, DS18B20 (pasang resistor pull-up 4.7k ke 3.3V)
 
+// ------------------- KONFIGURASI LCD 20x4 (I2C) -------------------
+// Wiring default ESP32: SDA -> GPIO21, SCL -> GPIO22, VCC -> 5V, GND -> GND
+#define LCD_ADDR 0x27   // alamat I2C modul LCD. Jika layar blank, coba 0x3F (cek pakai I2C scanner)
+#define LCD_COLS 20
+#define LCD_ROWS 4
+const unsigned long LCD_INTERVAL = 2000; // interval baca sensor & refresh LCD (ms) -> tampilan realtime
+
 OneWire oneWire(PIN_ONEWIRE_TEMP);
 DallasTemperature tempSensor(&oneWire);
 Preferences prefs;
+LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS);
 
 // ------------------- NILAI KALIBRASI (default/fallback) -------------------
 // Akan ditimpa otomatis oleh hasil kalibrasi tersimpan di NVS saat setup().
@@ -73,6 +87,13 @@ float turb_ntu_ref = 100.0; // nilai NTU larutan standar tsb
 float temp_offset = 0.0;    // offset kalibrasi suhu (°C)
 
 unsigned long lastSend = 0;
+unsigned long lastLCDUpdate = 0;
+
+// Nilai pembacaan sensor terakhir (di-update tiap LCD_INTERVAL, dipakai juga saat kirim data)
+float phTerakhir   = NAN;
+float turbTerakhir = NAN;
+float tdsTerakhir  = NAN;
+float suhuTerakhir = NAN;
 
 // ================= BACA TEGANGAN RERATA =================
 float readVoltage(int pin, int samples = 30) {
@@ -123,6 +144,25 @@ float readTurbidity() {
   float ntu = (v - turb_v_clear) * (turb_ntu_ref - 0.0) / (turb_v_ref - turb_v_clear);
   if (ntu < 0) ntu = 0;
   return ntu;
+}
+
+// ================= TAMPILKAN DATA REALTIME KE LCD 20x4 =================
+void tampilkanLCD(float ph, float turb, float tds, float suhu) {
+  lcd.setCursor(0, 0);
+  lcd.print("pH  : ");
+  if (isnan(ph)) lcd.print("--    "); else { lcd.print(ph, 2); lcd.print("     "); }
+
+  lcd.setCursor(0, 1);
+  lcd.print("Turb: ");
+  if (isnan(turb)) lcd.print("--        "); else { lcd.print(turb, 1); lcd.print(" NTU      "); }
+
+  lcd.setCursor(0, 2);
+  lcd.print("TDS : ");
+  if (isnan(tds)) lcd.print("--        "); else { lcd.print(tds, 1); lcd.print(" ppm      "); }
+
+  lcd.setCursor(0, 3);
+  lcd.print("Suhu: ");
+  if (isnan(suhu)) lcd.print("--       "); else { lcd.print(suhu, 1); lcd.write(byte(223)); lcd.print("C      "); }
 }
 
 // ================= TIMESTAMP ISO8601 (UTC) =================
@@ -206,6 +246,14 @@ void setup() {
 
   tempSensor.begin();
 
+  Wire.begin(); // default ESP32: SDA=21, SCL=22. Ganti jadi Wire.begin(SDA_PIN, SCL_PIN) jika pin lain
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Monitoring Air");
+  lcd.setCursor(0, 1);
+  lcd.print("Menghubungkan WiFi");
+
   loadKalibrasi();
 
   WiFi.mode(WIFI_STA);
@@ -226,6 +274,8 @@ void setup() {
   } else {
     Serial.println("Gagal terhubung ke WiFi, akan dicoba lagi di loop().");
   }
+
+  lcd.clear(); // bersihkan pesan "Menghubungkan WiFi" sebelum tampil data sensor
 }
 
 // ================= LOOP =================
@@ -234,20 +284,27 @@ void loop() {
     WiFi.reconnect();
   }
 
-  if (millis() - lastSend >= SEND_INTERVAL) {
-    lastSend = millis();
+  // -------- Baca sensor & tampilkan realtime di LCD --------
+  if (millis() - lastLCDUpdate >= LCD_INTERVAL) {
+    lastLCDUpdate = millis();
 
-    float suhu = readSuhu();
-    float ph   = readPH();
-    float tds  = readTDS(suhu);
-    float turb = readTurbidity();
+    suhuTerakhir = readSuhu();
+    phTerakhir   = readPH();
+    tdsTerakhir  = readTDS(suhuTerakhir);
+    turbTerakhir = readTurbidity();
 
     Serial.println("---- Hasil Pembacaan Sensor ----");
-    Serial.printf("pH        : %.2f\n", ph);
-    Serial.printf("Turbidity : %.2f NTU\n", turb);
-    Serial.printf("TDS       : %.2f ppm\n", tds);
-    Serial.printf("Suhu      : %.2f C\n", suhu);
+    Serial.printf("pH        : %.2f\n", phTerakhir);
+    Serial.printf("Turbidity : %.2f NTU\n", turbTerakhir);
+    Serial.printf("TDS       : %.2f ppm\n", tdsTerakhir);
+    Serial.printf("Suhu      : %.2f C\n", suhuTerakhir);
 
-    kirimData(ph, turb, tds, suhu);
+    tampilkanLCD(phTerakhir, turbTerakhir, tdsTerakhir, suhuTerakhir);
+  }
+
+  // -------- Kirim data ke API berkala (pakai nilai terakhir hasil baca) --------
+  if (millis() - lastSend >= SEND_INTERVAL) {
+    lastSend = millis();
+    kirimData(phTerakhir, turbTerakhir, tdsTerakhir, suhuTerakhir);
   }
 }
