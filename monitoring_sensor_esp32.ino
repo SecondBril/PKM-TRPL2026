@@ -10,22 +10,25 @@
 
   Data dikirim berkala ke REST API dalam format JSON.
 
-  PENTING: Sketch ini membaca nilai kalibrasi dari NVS (Preferences)
-  hasil sketch kalibrasi masing-masing sensor:
-    - kalibrasi_pH.ino
-    - kalibrasi_TDS.ino
-    - kalibrasi_turbidity.ino
-    - kalibrasi_suhu.ino
-  Jalankan sketch kalibrasi tersebut MINIMAL SEKALI sebelum
-  menjalankan sketch ini (nilai kalibrasi tersimpan permanen
-  di flash ESP32, tidak hilang walau ganti sketch).
+  PENTING soal kalibrasi:
+    - Sketch ini TIDAK butuh sketch kalibrasi terpisah sama sekali.
+      pH, TDS, Turbidity, dan Suhu semuanya pakai nilai/rumus tetap yang
+      sudah ditulis langsung di kode ini (lihat bagian KONFIGURASI
+      KALIBRASI di bawah). Tinggal upload dan jalankan.
+    - Kalau nanti hasil pembacaan sensor dirasa kurang akurat, tinggal
+      ubah angka-angka di bagian KONFIGURASI KALIBRASI (ph_calibration_value,
+      tds_k, turb_v_clear/turb_v_ref/turb_ntu_ref, temp_offset) lalu upload
+      ulang. Tidak ada lagi penyimpanan ke NVS/Preferences.
+    - Kalibrasi pH: trimpot di papan sensor disetel sampai tegangan output
+      terbaca ~2.50V saat probe dicelup di buffer pH 7.00, lalu hasil
+      tegangan itu dikonversi ke pH pakai rumus tetap di kode ini.
 
   Library yang dibutuhkan (install via Library Manager Arduino IDE):
     - ArduinoJson       (by Benoit Blanchon)
     - OneWire           (by Paul Stoffregen)
     - DallasTemperature (by Miles Burton)
     - LiquidCrystal I2C (by Frank de Brabander) -> untuk LCD 20x4 realtime
-  (WiFi.h, HTTPClient.h, Preferences.h, Wire.h sudah bawaan ESP32 core)
+  (WiFi.h, HTTPClient.h, Wire.h sudah bawaan ESP32 core)
 
   WIRING LCD 20x4 I2C (default ESP32):
     SDA -> GPIO21   SCL -> GPIO22   VCC -> 5V   GND -> GND
@@ -35,7 +38,6 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-#include <Preferences.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <time.h>
@@ -68,23 +70,34 @@ const unsigned long LCD_INTERVAL = 2000; // interval baca sensor & refresh LCD (
 
 OneWire oneWire(PIN_ONEWIRE_TEMP);
 DallasTemperature tempSensor(&oneWire);
-Preferences prefs;
 LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS);
 
-// ------------------- NILAI KALIBRASI (default/fallback) -------------------
-// Akan ditimpa otomatis oleh hasil kalibrasi tersimpan di NVS saat setup().
-float ph_v4   = 3.00;   // tegangan (V) saat probe di buffer pH 4.01
-float ph_v7   = 2.50;   // tegangan (V) saat probe di buffer pH 6.86
-const float PH_REF_1 = 4.01;
-const float PH_REF_2 = 6.86;
+// ================= KONFIGURASI KALIBRASI (semua nilai tetap, tanpa NVS) =================
+// Tidak perlu sketch kalibrasi terpisah. Kalau hasil pembacaan kurang akurat,
+// tinggal ubah angka-angka di bawah ini lalu upload ulang.
 
-float tds_k = 1.00;     // faktor koreksi kalibrasi TDS
+// --- pH ---
+// Cara kalibrasi: celupkan probe ke buffer pH 7.00, putar trimpot di papan
+// sensor sampai tegangan di pin PIN_PH terbaca ~2.50V, lalu rumus di bawah
+// ini yang mengonversi tegangan -> pH:
+//   pH = PH_SLOPE * V + ph_calibration_value
+// 21.34 = nilai default umum dari datasheet/tutorial sensor,
+// 1.5   = kompensasi tambahan hasil pengujian manual probe ini.
+// Kalau pembacaan pH masih meleset, geser nilai 1.5 ini (naik/turun)
+// sampai pembacaan pas dengan buffer pH 7.00 yang Anda pakai.
+float ph_calibration_value = 21.34 + 1.5;   // = 22.84
+const float PH_SLOPE = -5.70;
 
-float turb_v_clear = 3.30;  // tegangan (V) di air jernih / 0 NTU
-float turb_v_ref   = 2.50;  // tegangan (V) di larutan standar NTU
+// --- TDS --- (nilai default pabrikan, dipakai apa adanya)
+float tds_k = 1.00;     // faktor koreksi TDS, 1.00 = tanpa koreksi
+
+// --- Turbidity --- (nilai default pabrikan, dipakai apa adanya)
+float turb_v_clear = 3.30;  // tegangan (V) perkiraan di air jernih / 0 NTU
+float turb_v_ref   = 2.50;  // tegangan (V) perkiraan di larutan standar NTU
 float turb_ntu_ref = 100.0; // nilai NTU larutan standar tsb
 
-float temp_offset = 0.0;    // offset kalibrasi suhu (°C)
+// --- Suhu --- (nilai default, dipakai apa adanya)
+float temp_offset = 0.0;    // offset suhu (°C), 0.0 = tanpa koreksi
 
 unsigned long lastSend = 0;
 unsigned long lastLCDUpdate = 0;
@@ -118,9 +131,8 @@ float readSuhu() {
 
 // ================= BACA pH =================
 float readPH() {
-  float v = readVoltage(PIN_PH);
-  float slope = (PH_REF_2 - PH_REF_1) / (ph_v7 - ph_v4);
-  return PH_REF_1 + slope * (v - ph_v4);
+  float v = readVoltage(PIN_PH); // tegangan langsung dari ADC ESP32 (0-3.3V), TANPA dibagi 6
+  return PH_SLOPE * v + ph_calibration_value;
 }
 
 // ================= BACA TDS =================
@@ -176,22 +188,10 @@ String getTimestamp() {
   return String(buf);
 }
 
-// ================= LOAD KALIBRASI DARI NVS =================
-void loadKalibrasi() {
-  prefs.begin("calib", true); // read-only
-
-  ph_v4        = prefs.getFloat("ph_v4", ph_v4);
-  ph_v7        = prefs.getFloat("ph_v7", ph_v7);
-  tds_k        = prefs.getFloat("tds_k", tds_k);
-  turb_v_clear = prefs.getFloat("turb_vc", turb_v_clear);
-  turb_v_ref   = prefs.getFloat("turb_vr", turb_v_ref);
-  turb_ntu_ref = prefs.getFloat("turb_nr", turb_ntu_ref);
-  temp_offset  = prefs.getFloat("temp_off", temp_offset);
-
-  prefs.end();
-
-  Serial.println("=== Nilai kalibrasi yang dipakai ===");
-  Serial.printf("pH   : v4=%.3f V, v7=%.3f V\n", ph_v4, ph_v7);
+// ================= TAMPILKAN NILAI KALIBRASI YANG DIPAKAI (semua tetap, tanpa NVS) =================
+void tampilkanInfoKalibrasi() {
+  Serial.println("=== Nilai kalibrasi yang dipakai (tetap di kode, tanpa NVS) ===");
+  Serial.printf("pH   : slope=%.2f, calibration_value=%.2f\n", PH_SLOPE, ph_calibration_value);
   Serial.printf("TDS  : faktor k=%.3f\n", tds_k);
   Serial.printf("Turb : v_clear=%.3f V, v_ref=%.3f V @ %.1f NTU\n", turb_v_clear, turb_v_ref, turb_ntu_ref);
   Serial.printf("Suhu : offset=%.2f C\n", temp_offset);
@@ -254,7 +254,7 @@ void setup() {
   lcd.setCursor(0, 1);
   lcd.print("Menghubungkan WiFi");
 
-  loadKalibrasi();
+  tampilkanInfoKalibrasi();
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
