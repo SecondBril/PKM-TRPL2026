@@ -1,4 +1,4 @@
-# Monitoring Sensor Air dengan ESP32 (pH, Turbidity, TDS, Suhu)
+# Monitoring Sensor Air dengan ESP32 (pH, Turbidity, TDS, dan Suhu)
 
 ## Isi paket
 
